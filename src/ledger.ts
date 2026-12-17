@@ -1,0 +1,447 @@
+import type { Db, Tx } from "./db.js";
+import { inTx } from "./db.js";
+import { LedgerError, notFound } from "./errors.js";
+import { newId } from "./ids.js";
+
+export type Side = "debit" | "credit";
+
+export interface Account {
+  id: string;
+  name: string;
+  currency: string;
+  normal_balance: Side;
+  allow_negative: boolean;
+  posted_balance: number;
+  pending_out: number;
+  version: number;
+  metadata: Record<string, unknown>;
+  created_at: Date;
+}
+
+export interface Leg {
+  account_id: string;
+  direction: Side;
+  amount: number;
+}
+
+/**
+ * How an entry moves an account's balance. A debit raises a debit-normal account
+ * (cash, receivables) and lowers a credit-normal one (customer wallets, revenue).
+ */
+export const delta = (account: Pick<Account, "normal_balance">, direction: Side, amount: number) =>
+  direction === account.normal_balance ? amount : -amount;
+
+export const available = (a: Pick<Account, "posted_balance" | "pending_out">) => a.posted_balance - a.pending_out;
+
+export function serializeAccount(a: Account) {
+  return {
+    id: a.id,
+    name: a.name,
+    currency: a.currency.trim(),
+    normal_balance: a.normal_balance,
+    allow_negative: a.allow_negative,
+    balance: { posted: a.posted_balance, pending_out: a.pending_out, available: available(a) },
+    version: a.version,
+    metadata: a.metadata,
+    created_at: a.created_at,
+  };
+}
+
+// ---------------------------------------------------------------- accounts
+
+export async function createAccount(
+  db: Db | Tx,
+  input: { name: string; currency: string; normal_balance: Side; allow_negative?: boolean; metadata?: object },
+): Promise<Account> {
+  const { rows } = await db.query<Account>(
+    `INSERT INTO accounts (id, name, currency, normal_balance, allow_negative, metadata)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [newId("acc"), input.name, input.currency, input.normal_balance, input.allow_negative ?? false, input.metadata ?? {}],
+  );
+  return rows[0]!;
+}
+
+export async function getAccount(db: Db | Tx, id: string): Promise<Account> {
+  const { rows } = await db.query<Account>("SELECT * FROM accounts WHERE id = $1", [id]);
+  if (!rows[0]) throw notFound("account");
+  return rows[0];
+}
+
+/**
+ * Locks the accounts for the rest of the transaction.
+ *
+ * The ORDER BY is the important part. If one request transfers A -> B while
+ * another transfers B -> A and each locks "its" source first, they wait on each
+ * other forever and Postgres kills one with a deadlock error. Locking in one
+ * global order (by id) means every request queues the same way, so that cycle
+ * can't form. test/deadlock.test.ts runs both directions in parallel.
+ */
+async function lockAccounts(tx: Tx, ids: string[]): Promise<Map<string, Account>> {
+  const unique = [...new Set(ids)];
+  const { rows } = await tx.query<Account>(
+    "SELECT * FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    [unique],
+  );
+  if (rows.length !== unique.length) {
+    const found = new Set(rows.map((r) => r.id));
+    throw new LedgerError(404, "not_found", `account ${unique.find((id) => !found.has(id))} not found`);
+  }
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+// ---------------------------------------------------------------- posting
+
+function assertBalanced(legs: Leg[], accounts: Map<string, Account>) {
+  const perCurrency = new Map<string, number>();
+  for (const leg of legs) {
+    const currency = accounts.get(leg.account_id)!.currency;
+    const signed = leg.direction === "debit" ? leg.amount : -leg.amount;
+    perCurrency.set(currency, (perCurrency.get(currency) ?? 0) + signed);
+  }
+  for (const [currency, sum] of perCurrency) {
+    if (sum !== 0) {
+      throw new LedgerError(422, "unbalanced", `debits and credits differ by ${Math.abs(sum)} in ${currency.trim()}`);
+    }
+  }
+}
+
+/**
+ * Writes entries and moves the cached balances, inside the caller's transaction
+ * and with the accounts already locked. Rejects anything that would take a
+ * non-negative account below zero available.
+ */
+async function postLegs(tx: Tx, txnId: string, legs: Leg[], accounts: Map<string, Account>) {
+  assertBalanced(legs, accounts);
+
+  const changes = new Map<string, number>();
+  for (const leg of legs) {
+    const account = accounts.get(leg.account_id)!;
+    changes.set(account.id, (changes.get(account.id) ?? 0) + delta(account, leg.direction, leg.amount));
+  }
+
+  for (const [id, change] of changes) {
+    const account = accounts.get(id)!;
+    if (change < 0 && !account.allow_negative && available(account) + change < 0) {
+      throw new LedgerError(422, "insufficient_funds", `account ${id} has ${available(account)} available, needs ${-change}`, {
+        account_id: id,
+        available: available(account),
+        required: -change,
+      });
+    }
+  }
+
+  for (const [id, change] of changes) {
+    if (change === 0) continue;
+    const { rows } = await tx.query<Account>(
+      "UPDATE accounts SET posted_balance = posted_balance + $2, version = version + 1 WHERE id = $1 RETURNING *",
+      [id, change],
+    );
+    accounts.set(id, rows[0]!);
+  }
+
+  await tx.query(
+    `INSERT INTO entries (transaction_id, account_id, direction, amount, currency)
+     SELECT $1, a.account_id, a.direction::entry_direction, a.amount, acc.currency
+       FROM unnest($2::text[], $3::text[], $4::bigint[]) AS a(account_id, direction, amount)
+       JOIN accounts acc ON acc.id = a.account_id`,
+    [txnId, legs.map((l) => l.account_id), legs.map((l) => l.direction), legs.map((l) => l.amount)],
+  );
+}
+
+// ---------------------------------------------------------------- transactions
+
+export interface NewTransaction {
+  entries: Leg[];
+  description?: string;
+  metadata?: object;
+}
+
+/** A posted, multi-leg transaction. */
+export async function createTransaction(tx: Tx, input: NewTransaction) {
+  if (input.entries.length < 2) throw new LedgerError(422, "too_few_entries", "a transaction needs at least two entries");
+  const accounts = await lockAccounts(tx, input.entries.map((e) => e.account_id));
+  const id = newId("txn");
+  await tx.query("INSERT INTO transactions (id, status, description, metadata) VALUES ($1, 'posted', $2, $3)", [
+    id,
+    input.description ?? null,
+    input.metadata ?? {},
+  ]);
+  await postLegs(tx, id, input.entries, accounts);
+  return getTransaction(tx, id);
+}
+
+export interface NewTransfer {
+  debit_account_id: string;
+  credit_account_id: string;
+  amount: number;
+  description?: string;
+  metadata?: object;
+  /** Two-phase: reserve now, capture or void later. */
+  pending?: boolean;
+  hold_seconds?: number;
+}
+
+/** A transfer is a two-leg transaction, or a hold when `pending` is set. */
+export async function createTransfer(tx: Tx, input: NewTransfer, maxHoldSeconds: number) {
+  if (input.debit_account_id === input.credit_account_id) {
+    throw new LedgerError(422, "same_account", "debit and credit account must differ");
+  }
+  const legs: Leg[] = [
+    { account_id: input.debit_account_id, direction: "debit", amount: input.amount },
+    { account_id: input.credit_account_id, direction: "credit", amount: input.amount },
+  ];
+  if (!input.pending) return createTransaction(tx, { ...input, entries: legs });
+
+  const accounts = await lockAccounts(tx, [input.debit_account_id, input.credit_account_id]);
+  assertBalanced(legs, accounts);
+
+  // The money is reserved on the side whose balance goes down.
+  const outflows = legs.filter((l) => delta(accounts.get(l.account_id)!, l.direction, l.amount) < 0);
+  if (outflows.length !== 1) {
+    throw new LedgerError(422, "unsupported_hold", "a hold must reduce exactly one of the two accounts");
+  }
+  const reserved = accounts.get(outflows[0]!.account_id)!;
+  if (!reserved.allow_negative && available(reserved) < input.amount) {
+    throw new LedgerError(422, "insufficient_funds", `account ${reserved.id} has ${available(reserved)} available, needs ${input.amount}`, {
+      account_id: reserved.id,
+      available: available(reserved),
+      required: input.amount,
+    });
+  }
+
+  const holdSeconds = Math.min(input.hold_seconds ?? maxHoldSeconds, maxHoldSeconds);
+  const id = newId("txn");
+  await tx.query(
+    "UPDATE accounts SET pending_out = pending_out + $2, version = version + 1 WHERE id = $1",
+    [reserved.id, input.amount],
+  );
+  await tx.query(
+    `INSERT INTO transactions (id, status, description, metadata, hold_debit_id, hold_credit_id,
+                               hold_account_id, hold_amount, hold_currency, expires_at)
+     VALUES ($1, 'pending', $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9))`,
+    [
+      id,
+      input.description ?? null,
+      input.metadata ?? {},
+      input.debit_account_id,
+      input.credit_account_id,
+      reserved.id,
+      input.amount,
+      reserved.currency,
+      holdSeconds,
+    ],
+  );
+  return getTransaction(tx, id);
+}
+
+interface HoldRow {
+  id: string;
+  status: string;
+  hold_debit_id: string;
+  hold_credit_id: string;
+  hold_account_id: string;
+  hold_amount: number;
+  expired: boolean;
+}
+
+/** Gives the reserved money back to the account. Caller holds the row lock. */
+async function releaseHold(tx: Tx, hold: HoldRow, status: "captured" | "voided" | "expired") {
+  await tx.query("UPDATE accounts SET pending_out = pending_out - $2, version = version + 1 WHERE id = $1", [
+    hold.hold_account_id,
+    hold.hold_amount,
+  ]);
+  await tx.query("UPDATE transactions SET status = $2, resolved_at = now() WHERE id = $1", [hold.id, status]);
+}
+
+/**
+ * Locks the hold row first, then (inside capture) its accounts. The expiry
+ * sweeper takes locks in the same order, so capture, void and expiry racing on
+ * one hold serialize cleanly and exactly one of them wins.
+ */
+async function lockHold(tx: Tx, id: string): Promise<HoldRow> {
+  const { rows } = await tx.query<HoldRow>(
+    `SELECT id, status, hold_debit_id, hold_credit_id, hold_account_id, hold_amount,
+            expires_at <= now() AS expired
+       FROM transactions WHERE id = $1 FOR UPDATE`,
+    [id],
+  );
+  const hold = rows[0];
+  if (!hold) throw notFound("transaction");
+  if (hold.status === "posted") throw new LedgerError(409, "not_a_hold", "transaction is not a hold");
+  if (hold.status !== "pending") throw new LedgerError(409, `hold_${hold.status}`, `hold is already ${hold.status}`);
+  return hold;
+}
+
+/**
+ * Settles a hold, fully or partially. Returns the new posted transaction.
+ * An already-expired hold is released and reported as expired, never captured.
+ */
+export async function captureHold(db: Db, id: string, amount?: number) {
+  const outcome = await inTx(db, async (tx) => {
+    const hold = await lockHold(tx, id);
+    if (hold.expired) {
+      await releaseHold(tx, hold, "expired");
+      return null;
+    }
+    const capture = amount ?? hold.hold_amount;
+    if (capture > hold.hold_amount) {
+      throw new LedgerError(422, "capture_exceeds_hold", `can capture at most ${hold.hold_amount}`);
+    }
+    const accounts = await lockAccounts(tx, [hold.hold_debit_id, hold.hold_credit_id]);
+    await releaseHold(tx, hold, "captured");
+    const reserved = accounts.get(hold.hold_account_id)!;
+    accounts.set(reserved.id, { ...reserved, pending_out: reserved.pending_out - hold.hold_amount });
+
+    const childId = newId("txn");
+    await tx.query(
+      "INSERT INTO transactions (id, status, description, parent_id) SELECT $1, 'posted', description, id FROM transactions WHERE id = $2",
+      [childId, id],
+    );
+    await postLegs(
+      tx,
+      childId,
+      [
+        { account_id: hold.hold_debit_id, direction: "debit", amount: capture },
+        { account_id: hold.hold_credit_id, direction: "credit", amount: capture },
+      ],
+      accounts,
+    );
+    return getTransaction(tx, childId);
+  });
+  if (!outcome) throw new LedgerError(409, "hold_expired", "hold expired before it was captured");
+  return outcome;
+}
+
+export async function voidHold(db: Db, id: string) {
+  return inTx(db, async (tx) => {
+    const hold = await lockHold(tx, id);
+    await releaseHold(tx, hold, hold.expired ? "expired" : "voided");
+    return getTransaction(tx, id);
+  });
+}
+
+/**
+ * Releases holds past their expiry. SKIP LOCKED lets several instances sweep at
+ * once without stepping on each other or on a capture in progress.
+ */
+export async function expireHolds(db: Db, batch = 100): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const count = await inTx(db, async (tx) => {
+      const { rows } = await tx.query<HoldRow>(
+        `SELECT id, status, hold_debit_id, hold_credit_id, hold_account_id, hold_amount, true AS expired
+           FROM transactions
+          WHERE status = 'pending' AND expires_at <= now()
+          ORDER BY expires_at
+          LIMIT $1
+          FOR UPDATE SKIP LOCKED`,
+        [batch],
+      );
+      for (const hold of rows) await releaseHold(tx, hold, "expired");
+      return rows.length;
+    });
+    total += count;
+    if (count < batch) return total;
+  }
+}
+
+// ---------------------------------------------------------------- reads
+
+export async function getTransaction(db: Db | Tx, id: string) {
+  const { rows } = await db.query("SELECT * FROM transactions WHERE id = $1", [id]);
+  const t = rows[0];
+  if (!t) throw notFound("transaction");
+  const entries = await db.query(
+    "SELECT id, account_id, direction, amount, currency FROM entries WHERE transaction_id = $1 ORDER BY id",
+    [id],
+  );
+  return {
+    id: t.id,
+    status: t.status,
+    description: t.description,
+    metadata: t.metadata,
+    parent_id: t.parent_id,
+    hold:
+      t.status === "posted"
+        ? null
+        : {
+            debit_account_id: t.hold_debit_id,
+            credit_account_id: t.hold_credit_id,
+            reserved_on: t.hold_account_id,
+            amount: t.hold_amount,
+            currency: t.hold_currency?.trim(),
+            expires_at: t.expires_at,
+          },
+    entries: entries.rows.map((e) => ({ ...e, currency: e.currency.trim() })),
+    created_at: t.created_at,
+    resolved_at: t.resolved_at,
+  };
+}
+
+/** Newest first, keyset-paginated on the entry id (stable even while new entries arrive). */
+export async function listEntries(db: Db, accountId: string, limit: number, cursor?: string) {
+  await getAccount(db, accountId);
+  const before = cursor ? Number(Buffer.from(cursor, "base64url").toString()) : null;
+  if (cursor && !Number.isSafeInteger(before)) throw new LedgerError(400, "bad_cursor", "invalid cursor");
+  const { rows } = await db.query(
+    `SELECT e.id, e.transaction_id, e.direction, e.amount, e.currency, e.created_at
+       FROM entries e
+      WHERE e.account_id = $1 AND ($2::bigint IS NULL OR e.id < $2)
+      ORDER BY e.id DESC
+      LIMIT $3`,
+    [accountId, before, limit + 1],
+  );
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
+  return {
+    data: page.map((e) => ({ ...e, currency: e.currency.trim() })),
+    next_cursor: rows.length > limit && last ? Buffer.from(String(last.id)).toString("base64url") : null,
+  };
+}
+
+/** The posted balance at a point in time, recomputed from entries. */
+export async function balanceAsOf(db: Db, accountId: string, asOf: Date) {
+  const account = await getAccount(db, accountId);
+  const { rows } = await db.query<{ balance: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN direction::text = $3 THEN amount ELSE -amount END), 0)::bigint AS balance
+       FROM entries WHERE account_id = $1 AND created_at <= $2`,
+    [accountId, asOf, account.normal_balance],
+  );
+  return { account_id: accountId, as_of: asOf, posted: rows[0]!.balance };
+}
+
+/**
+ * Recomputes everything from scratch and compares it with the cached numbers:
+ * each account's posted balance against its entries, each pending_out against
+ * its open holds, and debits against credits for every currency.
+ */
+export async function reconcile(db: Db) {
+  const accounts = await db.query(
+    `SELECT a.id, a.posted_balance AS cached,
+            COALESCE(e.sum, 0)::bigint AS computed,
+            a.pending_out AS cached_pending,
+            COALESCE(h.sum, 0)::bigint AS computed_pending
+       FROM accounts a
+       LEFT JOIN LATERAL (
+            SELECT SUM(CASE WHEN direction::text = a.normal_balance::text THEN amount ELSE -amount END) AS sum
+              FROM entries WHERE account_id = a.id) e ON true
+       LEFT JOIN LATERAL (
+            SELECT SUM(hold_amount) AS sum
+              FROM transactions WHERE hold_account_id = a.id AND status = 'pending') h ON true
+      WHERE a.posted_balance <> COALESCE(e.sum, 0) OR a.pending_out <> COALESCE(h.sum, 0)`,
+  );
+  const currencies = await db.query(
+    `SELECT currency,
+            SUM(CASE WHEN direction = 'debit' THEN amount ELSE 0 END)::bigint AS debits,
+            SUM(CASE WHEN direction = 'credit' THEN amount ELSE 0 END)::bigint AS credits
+       FROM entries GROUP BY currency ORDER BY currency`,
+  );
+  const { rows: count } = await db.query<{ n: number }>("SELECT COUNT(*)::bigint AS n FROM accounts");
+  const unbalanced = currencies.rows.filter((c) => c.debits !== c.credits);
+  return {
+    ok: accounts.rows.length === 0 && unbalanced.length === 0,
+    accounts_checked: count[0]!.n,
+    account_mismatches: accounts.rows,
+    currencies: currencies.rows.map((c) => ({ ...c, currency: c.currency.trim(), balanced: c.debits === c.credits })),
+  };
+}
