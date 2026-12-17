@@ -1,0 +1,95 @@
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { expireHolds } from "../src/ledger.js";
+import { balance, call, type Ctx, deposit, pay, setup, teardown, wallets } from "./helpers.js";
+
+let ctx: Ctx;
+beforeEach(async () => {
+  if (ctx) await teardown(ctx);
+  ctx = await setup();
+});
+afterAll(() => teardown(ctx));
+
+const hold = (from: string, to: string, amount: number, hold_seconds?: number) =>
+  pay(ctx, from, to, amount, { pending: true, hold_seconds });
+
+describe("holds (authorize now, capture later)", () => {
+  it("reserves money without moving it", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 600);
+    expect(h.status).toBe(201);
+    expect(h.body).toMatchObject({ status: "pending", entries: [], hold: { amount: 600, reserved_on: w.guest } });
+
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 600, available: 400 });
+    expect((await pay(ctx, w.guest!, w.hotel!, 500)).body.error.code).toBe("insufficient_funds");
+    expect((await hold(w.guest!, w.hotel!, 401)).status).toBe(422);
+  });
+
+  it("captures part of a hold and releases the rest", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 600);
+
+    const cap = await call(ctx, "POST", `/v1/transactions/${h.body.id}/capture`, { amount: 450 });
+    expect(cap.status).toBe(201);
+    expect(cap.body).toMatchObject({ status: "posted", parent_id: h.body.id });
+
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 550, pending_out: 0, available: 550 });
+    expect((await balance(ctx, w.hotel!)).posted).toBe(450);
+    expect((await call(ctx, "GET", `/v1/transactions/${h.body.id}`)).body.status).toBe("captured");
+
+    const again = await call(ctx, "POST", `/v1/transactions/${h.body.id}/capture`, {});
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe("hold_captured");
+  });
+
+  it("won't capture more than was held", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 300);
+    const res = await call(ctx, "POST", `/v1/transactions/${h.body.id}/capture`, { amount: 301 });
+    expect(res.body.error.code).toBe("capture_exceeds_hold");
+    expect((await balance(ctx, w.guest!)).pending_out).toBe(300);
+  });
+
+  it("void gives the money back", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 600);
+    expect((await call(ctx, "POST", `/v1/transactions/${h.body.id}/void`)).body.status).toBe("voided");
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
+  });
+
+  it("expired holds are released by the sweeper and can't be captured", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const a = await hold(w.guest!, w.hotel!, 200, 60);
+    const b = await hold(w.guest!, w.hotel!, 300, 60);
+    await ctx.db.query("UPDATE transactions SET expires_at = now() - interval '1 second' WHERE id = ANY($1)", [[a.body.id, b.body.id]]);
+
+    // Capture races the sweeper: it must notice the expiry itself.
+    const late = await call(ctx, "POST", `/v1/transactions/${a.body.id}/capture`, {});
+    expect(late.body.error.code).toBe("hold_expired");
+
+    expect(await expireHolds(ctx.db)).toBe(1); // only b was still pending
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
+    expect((await call(ctx, "GET", `/v1/transactions/${b.body.id}`)).body.status).toBe("expired");
+  });
+
+  it("capture and void racing on the same hold: exactly one wins, every time", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 100_000);
+
+    for (let round = 0; round < 20; round++) {
+      const h = await hold(w.guest!, w.hotel!, 100);
+      const [capture, voided] = await Promise.all([
+        call(ctx, "POST", `/v1/transactions/${h.body.id}/capture`, {}),
+        call(ctx, "POST", `/v1/transactions/${h.body.id}/void`),
+      ]);
+      const winners = [capture.status === 201, voided.status === 200].filter(Boolean);
+      expect(winners).toHaveLength(1);
+    }
+    expect((await balance(ctx, w.guest!)).pending_out).toBe(0);
+    expect((await call(ctx, "GET", "/v1/reconciliation")).body.ok).toBe(true);
+  });
+});
