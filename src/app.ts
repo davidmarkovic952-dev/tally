@@ -13,6 +13,7 @@ import {
   createTransfer,
   getAccount,
   getTransaction,
+  listAccounts,
   listEntries,
   reconcile,
   serializeAccount,
@@ -133,6 +134,17 @@ export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD
     "/v1/accounts",
     write(accountBody, 201, async (tx, body) => serializeAccount(await createAccount(tx, body))),
   );
+
+  app.get("/v1/accounts", async (req) => {
+    const q = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+        cursor: z.string().optional(),
+        currency: z.string().regex(/^[A-Z]{3}$/).optional(),
+      })
+      .parse(req.query);
+    return listAccounts(db, q.limit, { cursor: q.cursor, currency: q.currency });
+  });
 
   app.get("/v1/accounts/:id", async (req) => serializeAccount(await getAccount(db, idParam.parse(req.params).id)));
 

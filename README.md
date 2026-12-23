@@ -79,6 +79,7 @@ All `/v1` routes need `Authorization: Bearer <key>`. Writes accept an
 | Method | Path | |
 |---|---|---|
 | POST | `/v1/accounts` | `{name, currency, normal_balance, allow_negative?, metadata?}` |
+| GET | `/v1/accounts` | `?limit=&cursor=&currency=EUR`, newest first, with balances |
 | GET | `/v1/accounts/:id` | balances: posted, pending_out, available |
 | GET | `/v1/accounts/:id/entries` | `?limit=&cursor=`, newest first |
 | GET | `/v1/accounts/:id/balance` | `?as_of=2026-12-01T00:00:00Z` for a past balance |

@@ -411,6 +411,41 @@ export async function balanceAsOf(db: Db, accountId: string, asOf: Date) {
 }
 
 /**
+ * All accounts, newest first, optionally only one currency. Keyset-paginated on
+ * (created_at, id) so a page never skips or repeats an account, even while new
+ * ones are being opened.
+ */
+export async function listAccounts(db: Db, limit: number, opts: { cursor?: string; currency?: string } = {}) {
+  let after: { t: string; id: string } | null = null;
+  if (opts.cursor) {
+    try {
+      const [t, id] = JSON.parse(Buffer.from(opts.cursor, "base64url").toString());
+      if (typeof t !== "string" || typeof id !== "string" || Number.isNaN(Date.parse(t))) throw new Error();
+      after = { t, id };
+    } catch {
+      throw new LedgerError(400, "bad_cursor", "invalid cursor");
+    }
+  }
+  const { rows } = await db.query<Account>(
+    `SELECT * FROM accounts
+      WHERE ($1::char(3) IS NULL OR currency = $1)
+        AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+      ORDER BY created_at DESC, id DESC
+      LIMIT $4`,
+    [opts.currency ?? null, after?.t ?? null, after?.id ?? null, limit + 1],
+  );
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
+  return {
+    data: page.map(serializeAccount),
+    next_cursor:
+      rows.length > limit && last
+        ? Buffer.from(JSON.stringify([last.created_at.toISOString(), last.id])).toString("base64url")
+        : null,
+  };
+}
+
+/**
  * Recomputes everything from scratch and compares it with the cached numbers:
  * each account's posted balance against its entries, each pending_out against
  * its open holds, and debits against credits for every currency.
