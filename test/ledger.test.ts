@@ -66,7 +66,23 @@ describe("accounts and transfers", () => {
     const usd = (await call(ctx, "POST", "/v1/accounts", { name: "usd", currency: "USD", normal_balance: "credit", allow_negative: true })).body;
     const res = await pay(ctx, usd.id, w.eur!, 100);
     expect(res.status).toBe(422);
-    expect(res.body.error.code).toBe("unbalanced");
+    expect(res.body.error).toMatchObject({ code: "currency_mismatch", debit_currency: "USD", credit_currency: "EUR" });
+
+    const hold = await pay(ctx, usd.id, w.eur!, 100, { pending: true });
+    expect(hold.status).toBe(422);
+    expect(hold.body.error.code).toBe("currency_mismatch");
+
+    const multi = await call(ctx, "POST", "/v1/transactions", {
+      entries: [
+        { account_id: usd.id, direction: "debit", amount: 100 },
+        { account_id: w.eur, direction: "credit", amount: 100 },
+      ],
+    });
+    expect(multi.status).toBe(422);
+    expect(multi.body.error.code).toBe("unbalanced");
+
+    const { rows } = await ctx.db.query("SELECT count(*)::int AS n FROM transactions");
+    expect(rows[0].n).toBe(0);
   });
 
   it("validates input", async () => {

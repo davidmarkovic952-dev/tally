@@ -83,7 +83,7 @@ All `/v1` routes need `Authorization: Bearer <key>`. Writes accept an
 | GET | `/v1/accounts/:id` | balances: posted, pending_out, available |
 | GET | `/v1/accounts/:id/entries` | `?limit=&cursor=`, newest first |
 | GET | `/v1/accounts/:id/balance` | `?as_of=2026-12-01T00:00:00Z` for a past balance |
-| POST | `/v1/transfers` | `{debit_account_id, credit_account_id, amount}`; add `pending: true, hold_seconds` for a hold |
+| POST | `/v1/transfers` | `{debit_account_id, credit_account_id, amount}`; add `pending: true, hold_seconds` for a hold; 422 `currency_mismatch` if the two accounts use different currencies |
 | POST | `/v1/transactions` | multi-leg: `{entries: [{account_id, direction, amount}, ...]}` |
 | GET | `/v1/transactions/:id` | with its entries |
 | POST | `/v1/transactions/:id/capture` | `{amount?}` partial or full; 409 if already captured, voided or expired |

@@ -160,6 +160,11 @@ export interface NewTransaction {
 export async function createTransaction(tx: Tx, input: NewTransaction) {
   if (input.entries.length < 2) throw new LedgerError(422, "too_few_entries", "a transaction needs at least two entries");
   const accounts = await lockAccounts(tx, input.entries.map((e) => e.account_id));
+  return postTransaction(tx, input, accounts);
+}
+
+/** Records a posted transaction whose accounts the caller has already locked. */
+async function postTransaction(tx: Tx, input: NewTransaction, accounts: Map<string, Account>) {
   const id = newId("txn");
   await tx.query("INSERT INTO transactions (id, status, description, metadata) VALUES ($1, 'posted', $2, $3)", [
     id,
@@ -190,9 +195,21 @@ export async function createTransfer(tx: Tx, input: NewTransfer, maxHoldSeconds:
     { account_id: input.debit_account_id, direction: "debit", amount: input.amount },
     { account_id: input.credit_account_id, direction: "credit", amount: input.amount },
   ];
-  if (!input.pending) return createTransaction(tx, { ...input, entries: legs });
-
   const accounts = await lockAccounts(tx, [input.debit_account_id, input.credit_account_id]);
+  // A transfer moves one amount between two accounts, so it can only balance in a
+  // single currency. Say so plainly instead of reporting it as "unbalanced".
+  const from = accounts.get(input.debit_account_id)!;
+  const to = accounts.get(input.credit_account_id)!;
+  if (from.currency !== to.currency) {
+    throw new LedgerError(
+      422,
+      "currency_mismatch",
+      `account ${from.id} is in ${from.currency.trim()} but account ${to.id} is in ${to.currency.trim()}`,
+      { debit_currency: from.currency.trim(), credit_currency: to.currency.trim() },
+    );
+  }
+  if (!input.pending) return postTransaction(tx, { ...input, entries: legs }, accounts);
+
   assertBalanced(legs, accounts);
 
   // The money is reserved on the side whose balance goes down.
