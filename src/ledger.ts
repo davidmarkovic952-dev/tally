@@ -74,7 +74,7 @@ export async function getAccount(db: Db | Tx, id: string): Promise<Account> {
  * another transfers B -> A and each locks "its" source first, they wait on each
  * other forever and Postgres kills one with a deadlock error. Locking in one
  * global order (by id) means every request queues the same way, so that cycle
- * can't form. test/deadlock.test.ts runs both directions in parallel.
+ * can't form. test/concurrency.test.ts runs both directions in parallel.
  */
 async function lockAccounts(tx: Tx, ids: string[]): Promise<Map<string, Account>> {
   const unique = [...new Set(ids)];
