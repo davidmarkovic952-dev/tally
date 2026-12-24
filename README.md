@@ -86,8 +86,8 @@ All `/v1` routes need `Authorization: Bearer <key>`. Writes accept an
 | POST | `/v1/transfers` | `{debit_account_id, credit_account_id, amount}`; add `pending: true, hold_seconds` for a hold; 422 `currency_mismatch` if the two accounts use different currencies |
 | POST | `/v1/transactions` | multi-leg: `{entries: [{account_id, direction, amount}, ...]}` |
 | GET | `/v1/transactions/:id` | with its entries |
-| POST | `/v1/transactions/:id/capture` | `{amount?}` partial or full; 409 if already captured, voided or expired |
-| POST | `/v1/transactions/:id/void` | release a hold |
+| POST | `/v1/transactions/:id/capture` | `{amount?}` partial or full; 409 if already captured, voided or expired; accepts `Idempotency-Key` |
+| POST | `/v1/transactions/:id/void` | release a hold; accepts `Idempotency-Key` |
 | GET | `/v1/reconciliation` | recompute and compare everything |
 | GET | `/health` | |
 
@@ -162,7 +162,7 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-28 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+30 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
 concurrency cases above, and the hold lifecycle including races and expiry. They run
 in CI on every push.

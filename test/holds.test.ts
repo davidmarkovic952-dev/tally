@@ -85,6 +85,41 @@ describe("holds (authorize now, capture later)", () => {
     expect((await call(ctx, "GET", `/v1/transactions/${b.body.id}`)).body.status).toBe("expired");
   });
 
+  it("a retried capture with the same Idempotency-Key replays the first result", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 600);
+    const url = `/v1/transactions/${h.body.id}/capture`;
+    const headers = { "idempotency-key": "capture-hold-0001" };
+
+    const first = await call(ctx, "POST", url, { amount: 450 }, headers);
+    expect(first.status).toBe(201);
+    const retry = await call(ctx, "POST", url, { amount: 450 }, headers);
+    expect(retry.status).toBe(201);
+    expect(retry.headers["idempotent-replayed"]).toBe("true");
+    expect(retry.body.id).toBe(first.body.id);
+
+    expect((await balance(ctx, w.hotel!)).posted).toBe(450);
+    expect((await call(ctx, "POST", url, { amount: 100 }, headers)).body.error.code).toBe("idempotency_key_reused");
+    // Without a key a second capture is still refused.
+    expect((await call(ctx, "POST", url, {})).body.error.code).toBe("hold_captured");
+  });
+
+  it("a retried void with the same Idempotency-Key replays the first result", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await hold(w.guest!, w.hotel!, 600);
+    const url = `/v1/transactions/${h.body.id}/void`;
+    const headers = { "idempotency-key": "void-hold-0001" };
+
+    expect((await call(ctx, "POST", url, undefined, headers)).body.status).toBe("voided");
+    const retry = await call(ctx, "POST", url, undefined, headers);
+    expect(retry.status).toBe(200);
+    expect(retry.headers["idempotent-replayed"]).toBe("true");
+    expect(retry.body.status).toBe("voided");
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
+  });
+
   it("capture and void racing on the same hold: exactly one wins, every time", async () => {
     const w = await wallets(ctx, "guest", "hotel");
     await deposit(ctx, w.bank!, w.guest!, 100_000);

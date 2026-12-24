@@ -16,6 +16,7 @@ import {
   listAccounts,
   listEntries,
   reconcile,
+  releaseIfExpired,
   serializeAccount,
   voidHold,
 } from "./ledger.js";
@@ -66,6 +67,7 @@ const transferBody = z
   });
 
 const captureBody = z.object({ amount: amount.optional() }).default({});
+const voidBody = z.object({}).default({});
 
 export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD_SECONDS">) {
   const app = Fastify({
@@ -186,13 +188,19 @@ export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD
 
   app.get("/v1/transactions/:id", async (req) => getTransaction(db, idParam.parse(req.params).id));
 
+  // Capture and void go through the same Idempotency-Key handling as every other
+  // write, so a client that retries after a timeout gets the original result back
+  // instead of a 409 that leaves it guessing whether the first attempt worked.
   app.post("/v1/transactions/:id/capture", async (req, reply) => {
     const { id } = idParam.parse(req.params);
-    const body = captureBody.parse(req.body ?? {});
-    return reply.code(201).send(await captureHold(db, id, body.amount));
+    await releaseIfExpired(db, id);
+    return write(captureBody, 201, (tx, body) => captureHold(tx, id, body.amount))(req, reply);
   });
 
-  app.post("/v1/transactions/:id/void", async (req) => voidHold(db, idParam.parse(req.params).id));
+  app.post("/v1/transactions/:id/void", async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    return write(voidBody, 200, (tx) => voidHold(tx, id))(req, reply);
+  });
 
   // ---- audit
   app.get("/v1/reconciliation", async () => reconcile(db));

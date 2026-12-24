@@ -290,51 +290,61 @@ async function lockHold(tx: Tx, id: string): Promise<HoldRow> {
 }
 
 /**
- * Settles a hold, fully or partially. Returns the new posted transaction.
- * An already-expired hold is released and reported as expired, never captured.
+ * Releases a hold that is past its expiry but not swept yet, in its own
+ * transaction. Capture calls this first so that an expired hold is given back
+ * right away and the 409 that follows is not rolled back with it.
  */
-export async function captureHold(db: Db, id: string, amount?: number) {
-  const outcome = await inTx(db, async (tx) => {
-    const hold = await lockHold(tx, id);
-    if (hold.expired) {
-      await releaseHold(tx, hold, "expired");
-      return null;
-    }
-    const capture = amount ?? hold.hold_amount;
-    if (capture > hold.hold_amount) {
-      throw new LedgerError(422, "capture_exceeds_hold", `can capture at most ${hold.hold_amount}`);
-    }
-    const accounts = await lockAccounts(tx, [hold.hold_debit_id, hold.hold_credit_id]);
-    await releaseHold(tx, hold, "captured");
-    const reserved = accounts.get(hold.hold_account_id)!;
-    accounts.set(reserved.id, { ...reserved, pending_out: reserved.pending_out - hold.hold_amount });
-
-    const childId = newId("txn");
-    await tx.query(
-      "INSERT INTO transactions (id, status, description, parent_id) SELECT $1, 'posted', description, id FROM transactions WHERE id = $2",
-      [childId, id],
+export async function releaseIfExpired(db: Db, id: string) {
+  await inTx(db, async (tx) => {
+    const { rows } = await tx.query<HoldRow>(
+      `SELECT id, status, hold_debit_id, hold_credit_id, hold_account_id, hold_amount, true AS expired
+         FROM transactions
+        WHERE id = $1 AND status = 'pending' AND expires_at <= now()
+        FOR UPDATE`,
+      [id],
     );
-    await postLegs(
-      tx,
-      childId,
-      [
-        { account_id: hold.hold_debit_id, direction: "debit", amount: capture },
-        { account_id: hold.hold_credit_id, direction: "credit", amount: capture },
-      ],
-      accounts,
-    );
-    return getTransaction(tx, childId);
+    if (rows[0]) await releaseHold(tx, rows[0], "expired");
   });
-  if (!outcome) throw new LedgerError(409, "hold_expired", "hold expired before it was captured");
-  return outcome;
 }
 
-export async function voidHold(db: Db, id: string) {
-  return inTx(db, async (tx) => {
-    const hold = await lockHold(tx, id);
-    await releaseHold(tx, hold, hold.expired ? "expired" : "voided");
-    return getTransaction(tx, id);
-  });
+/**
+ * Settles a hold, fully or partially, inside the caller's transaction. Returns
+ * the new posted transaction. An expired hold is never captured.
+ */
+export async function captureHold(tx: Tx, id: string, amount?: number) {
+  const hold = await lockHold(tx, id);
+  if (hold.expired) throw new LedgerError(409, "hold_expired", "hold expired before it was captured");
+  const capture = amount ?? hold.hold_amount;
+  if (capture > hold.hold_amount) {
+    throw new LedgerError(422, "capture_exceeds_hold", `can capture at most ${hold.hold_amount}`);
+  }
+  const accounts = await lockAccounts(tx, [hold.hold_debit_id, hold.hold_credit_id]);
+  await releaseHold(tx, hold, "captured");
+  const reserved = accounts.get(hold.hold_account_id)!;
+  accounts.set(reserved.id, { ...reserved, pending_out: reserved.pending_out - hold.hold_amount });
+
+  const childId = newId("txn");
+  await tx.query(
+    "INSERT INTO transactions (id, status, description, parent_id) SELECT $1, 'posted', description, id FROM transactions WHERE id = $2",
+    [childId, id],
+  );
+  await postLegs(
+    tx,
+    childId,
+    [
+      { account_id: hold.hold_debit_id, direction: "debit", amount: capture },
+      { account_id: hold.hold_credit_id, direction: "credit", amount: capture },
+    ],
+    accounts,
+  );
+  return getTransaction(tx, childId);
+}
+
+/** Releases a hold inside the caller's transaction. A hold already past its expiry is marked expired, not voided. */
+export async function voidHold(tx: Tx, id: string) {
+  const hold = await lockHold(tx, id);
+  await releaseHold(tx, hold, hold.expired ? "expired" : "voided");
+  return getTransaction(tx, id);
 }
 
 /**
