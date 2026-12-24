@@ -48,15 +48,22 @@ const transactionBody = z.object({
   metadata,
 });
 
-const transferBody = z.object({
-  debit_account_id: z.string(),
-  credit_account_id: z.string(),
-  amount,
-  description: z.string().max(500).optional(),
-  metadata,
-  pending: z.boolean().optional(),
-  hold_seconds: z.number().int().positive().optional(),
-});
+const transferBody = z
+  .object({
+    debit_account_id: z.string(),
+    credit_account_id: z.string(),
+    amount,
+    description: z.string().max(500).optional(),
+    metadata,
+    pending: z.boolean().optional(),
+    hold_seconds: z.number().int().positive().optional(),
+  })
+  // hold_seconds only means something for a hold; silently ignoring it would post
+  // the money immediately when the client expected a reservation.
+  .refine((b) => b.hold_seconds === undefined || b.pending === true, {
+    message: "hold_seconds requires pending: true",
+    path: ["hold_seconds"],
+  });
 
 const captureBody = z.object({ amount: amount.optional() }).default({});
 

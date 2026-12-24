@@ -13,6 +13,15 @@ const hold = (from: string, to: string, amount: number, hold_seconds?: number) =
   pay(ctx, from, to, amount, { pending: true, hold_seconds });
 
 describe("holds (authorize now, capture later)", () => {
+  it("rejects hold_seconds on a transfer that is not a hold", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const res = await pay(ctx, w.guest!, w.hotel!, 600, { hold_seconds: 60 });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe("invalid_request");
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
+  });
+
   it("reserves money without moving it", async () => {
     const w = await wallets(ctx, "guest", "hotel");
     await deposit(ctx, w.bank!, w.guest!, 1_000);
