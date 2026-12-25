@@ -85,6 +85,27 @@ describe("accounts and transfers", () => {
     expect(rows[0].n).toBe(0);
   });
 
+  it("refuses to move money from an account to itself", async () => {
+    const w = await wallets(ctx, "ana");
+    await deposit(ctx, w.bank!, w.ana!, 1_000);
+
+    const transfer = await pay(ctx, w.ana!, w.ana!, 100);
+    expect(transfer.status).toBe(422);
+    expect(transfer.body.error.code).toBe("same_account");
+
+    const multi = await call(ctx, "POST", "/v1/transactions", {
+      entries: [
+        { account_id: w.ana, direction: "debit", amount: 100 },
+        { account_id: w.ana, direction: "credit", amount: 100 },
+      ],
+    });
+    expect(multi.status).toBe(422);
+    expect(multi.body.error.code).toBe("same_account");
+
+    const { rows } = await ctx.db.query("SELECT count(*)::int AS n FROM entries WHERE account_id = $1", [w.ana]);
+    expect(rows[0].n).toBe(1); // only the deposit
+  });
+
   it("validates input", async () => {
     const res = await call(ctx, "POST", "/v1/transfers", { debit_account_id: "a", credit_account_id: "b", amount: 10.5 });
     expect(res.status).toBe(400);

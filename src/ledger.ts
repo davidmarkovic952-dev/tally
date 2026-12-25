@@ -159,6 +159,11 @@ export interface NewTransaction {
 /** A posted, multi-leg transaction. */
 export async function createTransaction(tx: Tx, input: NewTransaction) {
   if (input.entries.length < 2) throw new LedgerError(422, "too_few_entries", "a transaction needs at least two entries");
+  // Debiting and crediting the same account balances on paper but moves no money,
+  // and would leave noise entries in its history. Transfers already refuse this.
+  if (new Set(input.entries.map((e) => e.account_id)).size < 2) {
+    throw new LedgerError(422, "same_account", "a transaction must involve at least two different accounts");
+  }
   const accounts = await lockAccounts(tx, input.entries.map((e) => e.account_id));
   return postTransaction(tx, input, accounts);
 }
