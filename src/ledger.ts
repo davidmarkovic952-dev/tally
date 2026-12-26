@@ -377,6 +377,56 @@ export async function expireHolds(db: Db, batch = 100): Promise<number> {
   }
 }
 
+/**
+ * Books the mirror image of a posted transaction: every entry flipped, linked to
+ * the original through parent_id. Entries are never edited, so this is how a
+ * mistaken posting gets undone.
+ *
+ * The original row is locked first, then its accounts, the same order capture
+ * uses. Two reversals racing on one transaction serialize on that row lock and
+ * the second sees the first and gets a 409; the unique index on parent_id backs
+ * that up. The usual funds check applies: if the receiving account has already
+ * spent the money, the reversal fails with insufficient_funds.
+ */
+export async function reverseTransaction(tx: Tx, id: string, input: { description?: string; metadata?: object } = {}) {
+  const { rows } = await tx.query<{ id: string; status: string; description: string | null }>(
+    "SELECT id, status, description FROM transactions WHERE id = $1 FOR UPDATE",
+    [id],
+  );
+  const original = rows[0];
+  if (!original) throw notFound("transaction");
+  if (original.status !== "posted") {
+    throw new LedgerError(409, "not_posted", `only posted transactions can be reversed, this one is ${original.status}`);
+  }
+  const existing = await tx.query<{ id: string }>("SELECT id FROM transactions WHERE parent_id = $1", [id]);
+  if (existing.rows[0]) {
+    throw new LedgerError(409, "already_reversed", `transaction was already reversed by ${existing.rows[0].id}`, {
+      reversal_id: existing.rows[0].id,
+    });
+  }
+
+  const entries = await tx.query<Leg>(
+    "SELECT account_id, direction::text AS direction, amount FROM entries WHERE transaction_id = $1 ORDER BY id",
+    [id],
+  );
+  const legs: Leg[] = entries.rows.map((e) => ({
+    account_id: e.account_id,
+    direction: e.direction === "debit" ? "credit" : "debit",
+    amount: e.amount,
+  }));
+  const accounts = await lockAccounts(tx, legs.map((l) => l.account_id));
+
+  const reversalId = newId("txn");
+  await tx.query("INSERT INTO transactions (id, status, description, metadata, parent_id) VALUES ($1, 'posted', $2, $3, $4)", [
+    reversalId,
+    input.description ?? `reversal of ${id}`,
+    input.metadata ?? {},
+    id,
+  ]);
+  await postLegs(tx, reversalId, legs, accounts);
+  return getTransaction(tx, reversalId);
+}
+
 // ---------------------------------------------------------------- reads
 
 export async function getTransaction(db: Db | Tx, id: string) {

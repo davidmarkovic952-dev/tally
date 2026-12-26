@@ -31,6 +31,7 @@ test that fails if you remove the protection. I checked that by removing them.
   account, credit for things like customer wallets), optional overdraft.
 - **Transfers** and **multi-leg transactions** (e.g. buyer pays 50.00, seller gets
   47.50, platform fee 2.50, posted atomically).
+- **Reversals**: undo a posted transaction by booking its mirror image, once.
 - **Holds**: reserve money now, capture all or part of it later, or void it. Like a
   hotel or a card authorization. Holds expire on their own.
 - **Idempotency keys** on every write, safe under concurrent retries.
@@ -88,6 +89,7 @@ All `/v1` routes need `Authorization: Bearer <key>`. Writes accept an
 | GET | `/v1/transactions/:id` | with its entries |
 | POST | `/v1/transactions/:id/capture` | `{amount?}` partial or full; 409 if already captured, voided or expired; accepts `Idempotency-Key` |
 | POST | `/v1/transactions/:id/void` | release a hold; accepts `Idempotency-Key` |
+| POST | `/v1/transactions/:id/reverse` | `{description?, metadata?}` books the mirror entries, linked by `parent_id`; 409 `already_reversed` or `not_posted`, 422 `insufficient_funds` if the money was spent |
 | GET | `/v1/reconciliation` | recompute and compare everything |
 | GET | `/health` | |
 
@@ -162,9 +164,10 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-31 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+37 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
-concurrency cases above, and the hold lifecycle including races and expiry. They run
+concurrency cases above, the hold lifecycle including races and expiry, and
+reversals including a race between two of them. They run
 in CI on every push.
 
 ## Layout
@@ -175,14 +178,13 @@ src/ledger.ts               posting, locking, holds, reads, reconciliation
 src/idempotency.ts          Idempotency-Key handling
 src/app.ts                  routes, auth, validation (zod)
 src/server.ts               boot, migrations, expiry sweeper, graceful shutdown
-test/                       ledger, concurrency, holds
+test/                       ledger, concurrency, holds, reversals
 ```
 
 ## What I'd add next
 
 - Optimistic concurrency per account (`If-Match: version`) for clients that want it
 - An outbox table so other services can subscribe to postings
-- Reversal endpoint that books the mirror transaction with a link to the original
 - Partitioning `entries` by month once it gets big
 
 ## License

@@ -17,6 +17,7 @@ import {
   listEntries,
   reconcile,
   releaseIfExpired,
+  reverseTransaction,
   serializeAccount,
   voidHold,
 } from "./ledger.js";
@@ -68,6 +69,7 @@ const transferBody = z
 
 const captureBody = z.object({ amount: amount.optional() }).default({});
 const voidBody = z.object({}).default({});
+const reverseBody = z.object({ description: z.string().max(500).optional(), metadata }).default({});
 
 export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD_SECONDS">) {
   const app = Fastify({
@@ -200,6 +202,11 @@ export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD
   app.post("/v1/transactions/:id/void", async (req, reply) => {
     const { id } = idParam.parse(req.params);
     return write(voidBody, 200, (tx) => voidHold(tx, id))(req, reply);
+  });
+
+  app.post("/v1/transactions/:id/reverse", async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    return write(reverseBody, 201, (tx, body) => reverseTransaction(tx, id, body))(req, reply);
   });
 
   // ---- audit
