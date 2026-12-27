@@ -111,6 +111,40 @@ describe("accounts and transfers", () => {
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe("invalid_request");
   });
+
+  it("refuses a posting that would push a balance past the safe integer range", async () => {
+    const w = await wallets(ctx, "ana");
+    const max = Number.MAX_SAFE_INTEGER;
+    expect((await deposit(ctx, w.bank!, w.ana!, max)).status).toBe(201);
+
+    const res = await deposit(ctx, w.bank!, w.ana!, 1);
+    expect(res.status).toBe(422);
+    expect(res.body.error).toMatchObject({ code: "balance_out_of_range" });
+
+    // Nothing was written, and the accounts can still be read.
+    const account = await call(ctx, "GET", `/v1/accounts/${w.ana}`);
+    expect(account.status).toBe(200);
+    expect(account.body.balance).toEqual({ posted: max, pending_out: 0, available: max });
+    expect((await call(ctx, "GET", "/v1/reconciliation")).body.ok).toBe(true);
+  });
+
+  it("refuses a hold that would push pending_out past the safe integer range", async () => {
+    const w = await wallets(ctx, "marko");
+    const overdraft = (
+      await call(ctx, "POST", "/v1/accounts", { name: "Overdraft", currency: "EUR", normal_balance: "credit", allow_negative: true })
+    ).body.id;
+    const max = Number.MAX_SAFE_INTEGER;
+    expect((await pay(ctx, overdraft, w.marko!, max, { pending: true })).status).toBe(201);
+
+    const res = await pay(ctx, overdraft, w.marko!, 1, { pending: true });
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe("balance_out_of_range");
+    expect((await call(ctx, "GET", `/v1/accounts/${overdraft}`)).body.balance).toEqual({
+      posted: 0,
+      pending_out: max,
+      available: -max,
+    });
+  });
 });
 
 describe("the database enforces the rules too", () => {

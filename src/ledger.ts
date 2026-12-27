@@ -91,6 +91,23 @@ async function lockAccounts(tx: Tx, ids: string[]): Promise<Map<string, Account>
 
 // ---------------------------------------------------------------- posting
 
+/**
+ * BIGINT columns are read back as JS numbers and refused outside the safe
+ * integer range (see db.ts). Each amount is bounded on the way in, but a balance
+ * is a running sum: without this check enough large postings would fail with a
+ * 500, or for pending_out be stored and leave an account nobody can read.
+ */
+function assertInRange(account: Account, change: number, posted: number, pendingOut: number) {
+  if (![change, posted, pendingOut, posted - pendingOut].every(Number.isSafeInteger)) {
+    throw new LedgerError(
+      422,
+      "balance_out_of_range",
+      `account ${account.id} balance would leave the supported range of +/-${Number.MAX_SAFE_INTEGER}`,
+      { account_id: account.id },
+    );
+  }
+}
+
 function assertBalanced(legs: Leg[], accounts: Map<string, Account>) {
   const perCurrency = new Map<string, number>();
   for (const leg of legs) {
@@ -121,6 +138,7 @@ async function postLegs(tx: Tx, txnId: string, legs: Leg[], accounts: Map<string
 
   for (const [id, change] of changes) {
     const account = accounts.get(id)!;
+    assertInRange(account, change, account.posted_balance + change, account.pending_out);
     if (change < 0 && !account.allow_negative && available(account) + change < 0) {
       throw new LedgerError(422, "insufficient_funds", `account ${id} has ${available(account)} available, needs ${-change}`, {
         account_id: id,
@@ -230,6 +248,8 @@ export async function createTransfer(tx: Tx, input: NewTransfer, maxHoldSeconds:
       required: input.amount,
     });
   }
+
+  assertInRange(reserved, input.amount, reserved.posted_balance, reserved.pending_out + input.amount);
 
   const holdSeconds = Math.min(input.hold_seconds ?? maxHoldSeconds, maxHoldSeconds);
   const id = newId("txn");

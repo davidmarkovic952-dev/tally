@@ -164,7 +164,7 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-37 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+39 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
 concurrency cases above, the hold lifecycle including races and expiry, and
 reversals including a race between two of them. They run
