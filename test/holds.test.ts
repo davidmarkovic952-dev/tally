@@ -22,6 +22,20 @@ describe("holds (authorize now, capture later)", () => {
     expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
   });
 
+  it("rejects a hold longer than MAX_HOLD_SECONDS instead of shortening it", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const res = await hold(w.guest!, w.hotel!, 600, 3601);
+    expect(res.status).toBe(422);
+    expect(res.body.error).toMatchObject({ code: "hold_too_long", max_hold_seconds: 3600 });
+    expect(await balance(ctx, w.guest!)).toEqual({ posted: 1_000, pending_out: 0, available: 1_000 });
+
+    const ok = await hold(w.guest!, w.hotel!, 600, 3600);
+    expect(ok.status).toBe(201);
+    const ms = Date.parse(ok.body.hold.expires_at) - Date.parse(ok.body.created_at);
+    expect(Math.round(ms / 1000)).toBe(3600);
+  });
+
   it("reserves money without moving it", async () => {
     const w = await wallets(ctx, "guest", "hotel");
     await deposit(ctx, w.bank!, w.guest!, 1_000);

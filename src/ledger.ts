@@ -233,6 +233,14 @@ export async function createTransfer(tx: Tx, input: NewTransfer, maxHoldSeconds:
   }
   if (!input.pending) return postTransaction(tx, { ...input, entries: legs }, accounts);
 
+  // Quietly shortening the hold would let it expire before the client expects,
+  // and a capture planned for day 10 would then fail with hold_expired.
+  if (input.hold_seconds !== undefined && input.hold_seconds > maxHoldSeconds) {
+    throw new LedgerError(422, "hold_too_long", `hold_seconds can be at most ${maxHoldSeconds}`, {
+      max_hold_seconds: maxHoldSeconds,
+    });
+  }
+
   assertBalanced(legs, accounts);
 
   // The money is reserved on the side whose balance goes down.
@@ -251,7 +259,7 @@ export async function createTransfer(tx: Tx, input: NewTransfer, maxHoldSeconds:
 
   assertInRange(reserved, input.amount, reserved.posted_balance, reserved.pending_out + input.amount);
 
-  const holdSeconds = Math.min(input.hold_seconds ?? maxHoldSeconds, maxHoldSeconds);
+  const holdSeconds = input.hold_seconds ?? maxHoldSeconds;
   const id = newId("txn");
   await tx.query(
     "UPDATE accounts SET pending_out = pending_out + $2, version = version + 1 WHERE id = $1",
