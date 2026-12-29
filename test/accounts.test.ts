@@ -37,6 +37,29 @@ describe("listing accounts", () => {
     expect(ids).not.toContain(late);
   });
 
+  it("does not skip accounts opened within the same millisecond", async () => {
+    // Postgres keeps microseconds; a cursor cut down to milliseconds would jump
+    // over every account created later in the same millisecond as the page's last.
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) ids.push((await open(`same-ms-${i}`, "CHF")).body.id);
+    await ctx.db.query(
+      `UPDATE accounts SET created_at = '2030-01-01T00:00:00.000100Z'::timestamptz + (ord * interval '1 microsecond')
+         FROM unnest($1::text[]) WITH ORDINALITY AS u(id, ord) WHERE accounts.id = u.id`,
+      [ids],
+    );
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const res = await call(ctx, "GET", `/v1/accounts?currency=CHF&limit=1${cursor ? `&cursor=${cursor}` : ""}`);
+      expect(res.status).toBe(200);
+      seen.push(...res.body.data.map((a: { id: string }) => a.id));
+      cursor = res.body.next_cursor;
+    } while (cursor);
+
+    expect(seen).toEqual([...ids].reverse());
+  });
+
   it("filters by currency and returns balances", async () => {
     await open("usd-1", "USD");
     await open("usd-2", "USD");

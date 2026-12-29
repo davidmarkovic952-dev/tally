@@ -536,8 +536,12 @@ export async function listAccounts(db: Db, limit: number, opts: { cursor?: strin
       throw new LedgerError(400, "bad_cursor", "invalid cursor");
     }
   }
-  const { rows } = await db.query<Account>(
-    `SELECT * FROM accounts
+  // created_at goes into the cursor as text from Postgres, not via a JS Date:
+  // Date stops at milliseconds, and a truncated cursor would skip every account
+  // opened later in the same millisecond as the last one on the page.
+  const { rows } = await db.query<Account & { cursor_ts: string }>(
+    `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+       FROM accounts
       WHERE ($1::char(3) IS NULL OR currency = $1)
         AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
       ORDER BY created_at DESC, id DESC
@@ -550,7 +554,7 @@ export async function listAccounts(db: Db, limit: number, opts: { cursor?: strin
     data: page.map(serializeAccount),
     next_cursor:
       rows.length > limit && last
-        ? Buffer.from(JSON.stringify([last.created_at.toISOString(), last.id])).toString("base64url")
+        ? Buffer.from(JSON.stringify([last.cursor_ts, last.id])).toString("base64url")
         : null,
   };
 }
