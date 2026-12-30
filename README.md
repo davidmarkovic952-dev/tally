@@ -39,7 +39,7 @@ test that fails if you remove the protection. I checked that by removing them.
   past moment (`?as_of=`).
 - **Reconciliation**: recomputes every balance from raw entries and compares it with
   the cached numbers.
-- API keys stored only as SHA-256, never logged.
+- API keys stored only as SHA-256, never logged, and revocable.
 
 ## Quick start
 
@@ -56,6 +56,14 @@ npm install
 cp .env.example .env            # point DATABASE_URL at your Postgres
 npm run create-key -- my-app    # prints tly_...
 npm run dev
+```
+
+To take a key out of service (it gets 401 from the next request on):
+
+```bash
+npm run revoke-key -- tly_...       # one key
+npm run revoke-key -- my-app        # every active key created with that name
+# with Docker: docker compose exec api node dist/revoke-key.js my-app
 ```
 
 ```bash
@@ -164,10 +172,10 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-41 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+44 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
 concurrency cases above, the hold lifecycle including races and expiry, and
-reversals including a race between two of them. They run
+reversals including a race between two of them, and API key revocation. They run
 in CI on every push.
 
 ## Layout
@@ -178,7 +186,8 @@ src/ledger.ts               posting, locking, holds, reads, reconciliation
 src/idempotency.ts          Idempotency-Key handling
 src/app.ts                  routes, auth, validation (zod)
 src/server.ts               boot, migrations, expiry sweeper, graceful shutdown
-test/                       ledger, concurrency, holds, reversals
+src/create-key.ts           issue an API key; src/revoke-key.ts revokes one
+test/                       ledger, concurrency, holds, reversals, api keys
 ```
 
 ## What I'd add next

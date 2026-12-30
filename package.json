@@ -9,7 +9,8 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "create-key": "tsx src/create-key.ts"
+    "create-key": "tsx src/create-key.ts",
+    "revoke-key": "tsx src/revoke-key.ts"
   },
   "author": "David Marković",
   "license": "MIT",
