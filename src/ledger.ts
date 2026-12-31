@@ -356,9 +356,13 @@ export async function captureHold(tx: Tx, id: string, amount?: number) {
   const reserved = accounts.get(hold.hold_account_id)!;
   accounts.set(reserved.id, { ...reserved, pending_out: reserved.pending_out - hold.hold_amount });
 
+  // The capture is the transaction that actually moves the money, so it keeps the
+  // hold's description and metadata (an order id, a booking reference). Without
+  // them a client looking at the posted entries can't tell what they were for.
   const childId = newId("txn");
   await tx.query(
-    "INSERT INTO transactions (id, status, description, parent_id) SELECT $1, 'posted', description, id FROM transactions WHERE id = $2",
+    `INSERT INTO transactions (id, status, description, metadata, parent_id)
+     SELECT $1, 'posted', description, metadata, id FROM transactions WHERE id = $2`,
     [childId, id],
   );
   await postLegs(

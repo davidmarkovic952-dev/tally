@@ -66,6 +66,21 @@ describe("holds (authorize now, capture later)", () => {
     expect(again.body.error.code).toBe("hold_captured");
   });
 
+  it("the capture keeps the hold's description and metadata", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const h = await pay(ctx, w.guest!, w.hotel!, 600, {
+      pending: true,
+      description: "room 204",
+      metadata: { booking: "BK-1042" },
+    });
+
+    const cap = await call(ctx, "POST", `/v1/transactions/${h.body.id}/capture`, { amount: 500 });
+    expect(cap.status).toBe(201);
+    expect(cap.body).toMatchObject({ description: "room 204", metadata: { booking: "BK-1042" } });
+    expect((await call(ctx, "GET", `/v1/transactions/${cap.body.id}`)).body.metadata).toEqual({ booking: "BK-1042" });
+  });
+
   it("won't capture more than was held", async () => {
     const w = await wallets(ctx, "guest", "hotel");
     await deposit(ctx, w.bank!, w.guest!, 1_000);
