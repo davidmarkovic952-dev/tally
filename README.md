@@ -83,7 +83,8 @@ curl -s localhost:3000/v1/transfers -H "authorization: Bearer $KEY" -H "content-
 ## API
 
 All `/v1` routes need `Authorization: Bearer <key>`. Writes accept an
-`Idempotency-Key` header. Errors look like `{"error":{"code":"insufficient_funds","message":"...","available":1000,"required":1001}}`.
+`Idempotency-Key` header. Errors look like `{"error":{"code":"insufficient_funds","message":"...","available":1000,"required":1001}}`,
+including 404 `route_not_found` for a path or method that does not exist.
 
 | Method | Path | |
 |---|---|---|
@@ -172,7 +173,7 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-45 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+46 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
 concurrency cases above, the hold lifecycle including races and expiry, and
 reversals including a race between two of them, and API key revocation. They run

@@ -96,6 +96,12 @@ export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD
     return reply.code(500).send({ error: { code: "internal", message: "internal error" } });
   });
 
+  // Fastify's default 404 body has `error` as a plain string, so a client reading
+  // `error.code` like for every other failure would get undefined. Keep one shape.
+  app.setNotFoundHandler((req, reply) =>
+    reply.code(404).send({ error: { code: "route_not_found", message: `no route for ${req.method} ${req.url.split("?")[0]}` } }),
+  );
+
   app.get("/health", async () => {
     await db.query("SELECT 1");
     return { ok: true };

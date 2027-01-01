@@ -112,6 +112,20 @@ describe("accounts and transfers", () => {
     expect(res.body.error.code).toBe("invalid_request");
   });
 
+  it("answers unknown routes with the usual error shape, after the key check", async () => {
+    const res = await call(ctx, "GET", "/v1/acounts?limit=5");
+    expect(res.status).toBe(404);
+    expect(res.body.error).toEqual({ code: "route_not_found", message: "no route for GET /v1/acounts" });
+
+    const wrongMethod = await call(ctx, "POST", "/v1/reconciliation", {});
+    expect(wrongMethod.status).toBe(404);
+    expect(wrongMethod.body.error.code).toBe("route_not_found");
+
+    // Without a key, an unknown /v1 path is still a 401: route names aren't probed for free.
+    const anon = await ctx.app.inject({ method: "GET", url: "/v1/acounts" });
+    expect(anon.statusCode).toBe(401);
+  });
+
   it("refuses a posting that would push a balance past the safe integer range", async () => {
     const w = await wallets(ctx, "ana");
     const max = Number.MAX_SAFE_INTEGER;
