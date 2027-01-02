@@ -165,4 +165,46 @@ describe("holds (authorize now, capture later)", () => {
     expect((await balance(ctx, w.guest!)).pending_out).toBe(0);
     expect((await call(ctx, "GET", "/v1/reconciliation")).body.ok).toBe(true);
   });
+
+  it("lists the open holds that make up an account's pending_out", async () => {
+    const w = await wallets(ctx, "guest", "hotel");
+    await deposit(ctx, w.bank!, w.guest!, 1_000);
+    const a = await hold(w.guest!, w.hotel!, 100);
+    const b = await hold(w.guest!, w.hotel!, 200);
+    const c = await hold(w.guest!, w.hotel!, 300);
+    const d = await hold(w.guest!, w.hotel!, 50);
+    await call(ctx, "POST", `/v1/transactions/${b.body.id}/void`);
+    await call(ctx, "POST", `/v1/transactions/${d.body.id}/capture`, {});
+    // Past its expiry but not swept yet: it still reserves money, so it is listed.
+    await ctx.db.query("UPDATE transactions SET expires_at = now() - interval '1 second' WHERE id = $1", [a.body.id]);
+
+    const seen: { id: string; hold: { amount: number } }[] = [];
+    let cursor: string | null = null;
+    do {
+      const res = await call(ctx, "GET", `/v1/accounts/${w.guest}/holds?limit=1${cursor ? `&cursor=${cursor}` : ""}`);
+      expect(res.status).toBe(200);
+      seen.push(...res.body.data);
+      cursor = res.body.next_cursor;
+    } while (cursor);
+
+    expect(seen.map((h) => h.id)).toEqual([c.body.id, a.body.id]);
+    expect(seen[0]).toMatchObject({ status: "pending", entries: [], hold: { amount: 300, reserved_on: w.guest, currency: "EUR" } });
+    const total = seen.reduce((sum, h) => sum + h.hold.amount, 0);
+    expect(total).toBe((await balance(ctx, w.guest!)).pending_out);
+
+    // The receiving side reserves nothing.
+    expect((await call(ctx, "GET", `/v1/accounts/${w.hotel}/holds`)).body).toEqual({ data: [], next_cursor: null });
+
+    await expireHolds(ctx.db);
+    const after = await call(ctx, "GET", `/v1/accounts/${w.guest}/holds`);
+    expect(after.body.data.map((h: { id: string }) => h.id)).toEqual([c.body.id]);
+  });
+
+  it("answers 404 for an unknown account and 400 for a forged cursor", async () => {
+    const w = await wallets(ctx, "guest");
+    expect((await call(ctx, "GET", "/v1/accounts/acc_missing/holds")).body.error.code).toBe("not_found");
+    const bad = await call(ctx, "GET", `/v1/accounts/${w.guest}/holds?cursor=not-a-cursor`);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.code).toBe("bad_cursor");
+  });
 });

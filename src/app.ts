@@ -15,6 +15,7 @@ import {
   getTransaction,
   listAccounts,
   listEntries,
+  listHolds,
   reconcile,
   releaseIfExpired,
   reverseTransaction,
@@ -171,6 +172,14 @@ export async function buildApp(db: Db, cfg: Pick<Config, "LOG_LEVEL" | "MAX_HOLD
       .object({ limit: z.coerce.number().int().min(1).max(200).default(50), cursor: z.string().optional() })
       .parse(req.query);
     return listEntries(db, id, q.limit, q.cursor);
+  });
+
+  app.get("/v1/accounts/:id/holds", async (req) => {
+    const { id } = idParam.parse(req.params);
+    const q = z
+      .object({ limit: z.coerce.number().int().min(1).max(200).default(50), cursor: z.string().optional() })
+      .parse(req.query);
+    return listHolds(db, id, q.limit, q.cursor);
   });
 
   app.get("/v1/accounts/:id/balance", async (req) => {

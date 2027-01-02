@@ -92,6 +92,7 @@ including 404 `route_not_found` for a path or method that does not exist.
 | GET | `/v1/accounts` | `?limit=&cursor=&currency=EUR`, newest first, with balances |
 | GET | `/v1/accounts/:id` | balances: posted, pending_out, available |
 | GET | `/v1/accounts/:id/entries` | `?limit=&cursor=`, newest first |
+| GET | `/v1/accounts/:id/holds` | `?limit=&cursor=`, open holds reserved on the account, newest first; their amounts add up to `pending_out` |
 | GET | `/v1/accounts/:id/balance` | `?as_of=2026-12-01T00:00:00Z` for a past balance |
 | POST | `/v1/transfers` | `{debit_account_id, credit_account_id, amount}`; add `pending: true, hold_seconds` for a hold (422 `hold_too_long` above `MAX_HOLD_SECONDS`); 422 `currency_mismatch` if the two accounts use different currencies |
 | POST | `/v1/transactions` | multi-leg: `{entries: [{account_id, direction, amount}, ...]}`; 422 `same_account` if every entry is on one account |
@@ -173,7 +174,7 @@ changes one cached balance with raw SQL and checks that it's reported.
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/tally_test npm test
 ```
 
-46 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
+48 tests against a real Postgres, no mocks: transfers, multi-leg, validation, the
 database-level guarantees, pagination, past balances, reconciliation, the three
 concurrency cases above, the hold lifecycle including races and expiry, and
 reversals including a race between two of them, and API key revocation. They run
@@ -183,6 +184,7 @@ in CI on every push.
 
 ```
 migrations/001_ledger.sql   schema, constraints, balance + append-only triggers
+migrations/002_*.sql        later schema changes (indexes)
 src/ledger.ts               posting, locking, holds, reads, reconciliation
 src/idempotency.ts          Idempotency-Key handling
 src/app.ts                  routes, auth, validation (zod)

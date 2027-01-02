@@ -462,13 +462,41 @@ export async function reverseTransaction(tx: Tx, id: string, input: { descriptio
 // ---------------------------------------------------------------- reads
 
 export async function getTransaction(db: Db | Tx, id: string) {
-  const { rows } = await db.query("SELECT * FROM transactions WHERE id = $1", [id]);
+  const { rows } = await db.query<TransactionRow>("SELECT * FROM transactions WHERE id = $1", [id]);
   const t = rows[0];
   if (!t) throw notFound("transaction");
-  const entries = await db.query(
+  const entries = await db.query<EntryRow>(
     "SELECT id, account_id, direction, amount, currency FROM entries WHERE transaction_id = $1 ORDER BY id",
     [id],
   );
+  return serializeTransaction(t, entries.rows);
+}
+
+interface TransactionRow {
+  id: string;
+  status: string;
+  description: string | null;
+  metadata: Record<string, unknown>;
+  parent_id: string | null;
+  hold_debit_id: string | null;
+  hold_credit_id: string | null;
+  hold_account_id: string | null;
+  hold_amount: number | null;
+  hold_currency: string | null;
+  expires_at: Date | null;
+  created_at: Date;
+  resolved_at: Date | null;
+}
+
+interface EntryRow {
+  id: number;
+  account_id: string;
+  direction: Side;
+  amount: number;
+  currency: string;
+}
+
+function serializeTransaction(t: TransactionRow, entries: EntryRow[]) {
   return {
     id: t.id,
     status: t.status,
@@ -486,7 +514,7 @@ export async function getTransaction(db: Db | Tx, id: string) {
             currency: t.hold_currency?.trim(),
             expires_at: t.expires_at,
           },
-    entries: entries.rows.map((e) => ({ ...e, currency: e.currency.trim() })),
+    entries: entries.map((e) => ({ ...e, currency: e.currency.trim() })),
     created_at: t.created_at,
     resolved_at: t.resolved_at,
   };
@@ -530,16 +558,7 @@ export async function balanceAsOf(db: Db, accountId: string, asOf: Date) {
  * ones are being opened.
  */
 export async function listAccounts(db: Db, limit: number, opts: { cursor?: string; currency?: string } = {}) {
-  let after: { t: string; id: string } | null = null;
-  if (opts.cursor) {
-    try {
-      const [t, id] = JSON.parse(Buffer.from(opts.cursor, "base64url").toString());
-      if (typeof t !== "string" || typeof id !== "string" || Number.isNaN(Date.parse(t))) throw new Error();
-      after = { t, id };
-    } catch {
-      throw new LedgerError(400, "bad_cursor", "invalid cursor");
-    }
-  }
+  const after = decodeTimeCursor(opts.cursor);
   // created_at goes into the cursor as text from Postgres, not via a JS Date:
   // Date stops at milliseconds, and a truncated cursor would skip every account
   // opened later in the same millisecond as the last one on the page.
@@ -556,10 +575,50 @@ export async function listAccounts(db: Db, limit: number, opts: { cursor?: strin
   const last = page[page.length - 1];
   return {
     data: page.map(serializeAccount),
-    next_cursor:
-      rows.length > limit && last
-        ? Buffer.from(JSON.stringify([last.cursor_ts, last.id])).toString("base64url")
-        : null,
+    next_cursor: rows.length > limit && last ? encodeTimeCursor(last.cursor_ts, last.id) : null,
+  };
+}
+
+/**
+ * Cursor for lists ordered by (created_at, id), newest first. The timestamp is
+ * kept as text from Postgres with microseconds (see listAccounts).
+ */
+function decodeTimeCursor(cursor?: string): { t: string; id: string } | null {
+  if (!cursor) return null;
+  try {
+    const [t, id] = JSON.parse(Buffer.from(cursor, "base64url").toString());
+    if (typeof t !== "string" || typeof id !== "string" || Number.isNaN(Date.parse(t))) throw new Error();
+    return { t, id };
+  } catch {
+    throw new LedgerError(400, "bad_cursor", "invalid cursor");
+  }
+}
+
+const encodeTimeCursor = (t: string, id: string) => Buffer.from(JSON.stringify([t, id])).toString("base64url");
+
+/**
+ * The open holds that make up an account's pending_out, newest first. A hold
+ * past its expiry that the sweeper hasn't released yet is still listed: until it
+ * is released it still reserves money, and the amounts here should add up to
+ * pending_out.
+ */
+export async function listHolds(db: Db, accountId: string, limit: number, cursor?: string) {
+  await getAccount(db, accountId);
+  const after = decodeTimeCursor(cursor);
+  const { rows } = await db.query<TransactionRow & { cursor_ts: string }>(
+    `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+       FROM transactions
+      WHERE hold_account_id = $1 AND status = 'pending'
+        AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+      ORDER BY created_at DESC, id DESC
+      LIMIT $4`,
+    [accountId, after?.t ?? null, after?.id ?? null, limit + 1],
+  );
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
+  return {
+    data: page.map(({ cursor_ts: _, ...t }) => serializeTransaction(t, [])),
+    next_cursor: rows.length > limit && last ? encodeTimeCursor(last.cursor_ts, last.id) : null,
   };
 }
 
